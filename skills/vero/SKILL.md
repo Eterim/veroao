@@ -26,6 +26,7 @@ Base URL: `https://api.vero.ao`
 - **`taxRate` is optional and you should omit it when possible.** If sent, only `0`, `5` or `14` are accepted. If omitted, the server resolves it from the organisation's VAT regime (`ivaRegime`/`defaultTaxRate`, set in the dashboard under Definições → Perfil) - never hard-code `14`. Organisations in the `isento` or `simplificado` regime ("Exclusão" in the UI) **cannot** have lines with a rate other than `0`; the API rejects an incompatible rate with `422 tax_rate_incompatible_with_regime`. If the organisation has no regime configured, the fallback is `14%`.
 - **`idempotencyKey`** - always send a unique value (e.g. the order ID in your system) when creating invoices. Prevents duplicates on network retries.
 - **Consumidor Final**: for anonymous/counter sales, create or use a customer with `isConsumidorFinal: true` instead of inventing a NIF. The system assigns the generic NIF `999999999`.
+- **`reference`** (optional, max 60 chars) is the product reference, e.g. a colour or model (`HP305-AZ`). It is printed on the PDF under the item name. If omitted on a line with `productId`, Vero uses the product's reference when the merchant set one (auto-generated product codes are never printed).
 - **`taxExemptionCode`** is required when `taxRate` ends up `0` (sent or resolved from the regime), except for Consumidor Final - the API rejects with `422 tax_exemption_code_required` if missing. Common codes: `M04` exclusion, `M22` health, `M21` education, `M13` books, `M30` exports.
 - **Sandbox**: sandbox organisations (or `test` keys) never submit to the real AGT - `hash`, `atcud` and `agtStatus` come back `null` and the number has the `TESTE` prefix. Use it to test without AGT certification.
 - **`customers.ensure()` never persists in sandbox**: with a `test` key it returns an ephemeral customer whose `id` looks like `sandbox_cus_...` (not a UUID), rebuilt from the request and not stored. Use that `id` as `customerId` when creating the invoice - it works - but don't expect to find it later with `GET /customers`.
@@ -84,6 +85,8 @@ const invoice = await vero.invoices.create(orgId, {
 | Type | Base endpoint | Note |
 |---|---|---|
 | Invoice (FT) / Invoice-receipt (FR) | `/v1/organisations/{orgId}/invoices` | `documentType: 'FT'` or `'FR'` |
+| Advance invoice (FA) | `/v1/organisations/{orgId}/invoices` with `documentType: 'FA'` | Money received before invoicing everything; paid on issue (like FR), no stock, no withholding. The final FT/FR lists it in `advances: [{ invoiceId, amount? }]` (amount with VAT, cents; omit = everything left): the invoice is issued at its **full value** and Vero then issues a **credit note on the FA** (the law requires this, DP 71/25 art. 8 n.º 10). The advance counts as already paid: amount due = `total - advanceNet - advanceTax`; a receipt without `amount` settles only that. Open balances: `GET /v1/organisations/{orgId}/advances?customerId=` (`remaining`). From a pro-forma: `POST .../proformas/{id}/advance` `{ percent }` or `{ amount }`, then `convert` with `advances`. SDK: `vero.invoices.advances()`, `vero.proformas.advance()` (@veroao/node ≥ 1.5) |
+| Recurring invoice | `/v1/organisations/{orgId}/recurring-invoices` | An FT repeated on day `dayOfMonth` every `intervalMonths` (1/3/6/12), issued by Vero on the day itself (the AGT requires the issue date; never future-dated). `mode: 'auto'` issues alone, `'confirm'` (default) waits in `GET .../recurring-invoices-pending` → `POST .../recurring-invoices-pending/{runId}/issue`. **Live key only** (`403 not_available_in_test`). Alternative: your own cron + `POST /invoices` with one `idempotencyKey` per period. SDK: `vero.recurringInvoices` (@veroao/node ≥ 1.5) |
 | Credit note | `/v1/organisations/{orgId}/invoices/{invoiceId}/credit-note` | Cancels/corrects an issued invoice |
 | Debit note | `/v1/organisations/{orgId}/debit-notes` | Standalone document. **No VAT** (DP 71/25, art. 3): lines at 0%, `taxExemptionCode` defaults to `M02`; `taxRate` 5/14 → `422 debit_note_tax_not_allowed` |
 | Receipt | `/v1/organisations/{orgId}/invoices/{invoiceId}/receipt` | Confirms payment of an FT (not an FR, which is already paid). Body (all optional): `amount` (cents, default = what is still owed), `receivedIn`, `receivedAt`, `paymentMethod`. SDK: `vero.receipts.create(orgId, invoiceId, {...})` |
@@ -126,6 +129,9 @@ Each delivery carries `X-Vero-Signature: sha256=...` (HMAC of the body with the 
 | `422 tax_rate_incompatible_with_regime` | Line with `taxRate` ≠ 0 in an organisation in the `isento`/`simplificado` regime |
 | `422 tax_exemption_code_required` | `taxRate` resolved to `0` but `taxExemptionCode` is missing (and it isn't Consumidor Final) |
 | `422 invalid_tax_rate` | `taxRate` sent is not `0`, `5` or `14` |
+| `422 advance_not_available` / `advance_exceeds_balance` / `advance_exceeds_invoice` | The FA in `advances` is not this customer's, has no balance left, or deducts more than the invoice (`message` is readable; `available` comes with the balance error) |
+| `409 advance_in_use` / `invoice_has_advances` | Cancelling or crediting an FA that was already deducted, or the final invoice that deducted it - the regularization is already at the AGT |
+| `403 not_available_in_test` | Recurring invoices with a test key (they would later issue real invoices) |
 
 ## More
 
